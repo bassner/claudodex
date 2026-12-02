@@ -183,6 +183,9 @@ func TestUsageCommandFetchesCodexUsage(t *testing.T) {
 			t.Fatalf("authorization = %q", got)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
+			"spend_control": map[string]any{
+				"individual_limit": map[string]any{"unit": "usd", "limit": "20.05", "used": "12.34"},
+			},
 			"rate_limit": map[string]any{
 				"primary_window": map[string]any{
 					"limit_window_seconds": 18000,
@@ -220,6 +223,7 @@ func TestUsageCommandFetchesCodexUsage(t *testing.T) {
 		"Codex usage",
 		"five_hour: 13%",
 		"seven_day: 22%",
+		"monthly spend limit: $20.05 USD",
 		"service_tier: standard",
 	} {
 		if !strings.Contains(stdout.String(), want) {

@@ -92,16 +92,61 @@ func extraUsage(raw map[string]any) any {
 	if !hasCredits && !hasSpendObj && !hasCreditsObj {
 		return nil
 	}
-	var monthlyLimit any
-	if hasSpendObj {
-		monthlyLimit = numberOrNil(spend["individual_limit"])
-	}
-	return map[string]any{
+	out := map[string]any{
 		"is_enabled":    hasCredits || hasSpendObj,
-		"monthly_limit": monthlyLimit,
+		"monthly_limit": nil,
 		"used_credits":  nil,
 		"utilization":   nil,
 	}
+	limit := spend["individual_limit"]
+	details, nested := limit.(map[string]any)
+	if !nested {
+		if amount, ok := spendAmount(limit); ok {
+			out["monthly_limit"] = amount
+		}
+		return out
+	}
+	switch details["unit"] {
+	case nil, "credit":
+		if amount, ok := spendAmount(details["limit"]); ok {
+			out["monthly_limit"] = amount
+		}
+	case "usd":
+		// In Claude's usage response, currency identifies monetary amounts in
+		// minor units. The historical JSON key used_credits also carries spend
+		// in that currency when it is present.
+		out["currency"] = "USD"
+		for upstream, downstream := range map[string]string{"limit": "monthly_limit", "used": "used_credits"} {
+			if amount, ok := spendAmount(details[upstream]); ok && amount <= math.MaxInt64/100 {
+				out[downstream] = math.Round(amount * 100)
+			}
+		}
+		if percent, ok := spendAmount(details["used_percent"]); ok {
+			out["utilization"] = percent
+		}
+	}
+	return out
+}
+
+func spendAmount(value any) (float64, bool) {
+	var amount float64
+	switch v := value.(type) {
+	case string:
+		var err error
+		amount, err = strconv.ParseFloat(v, 64)
+		if err != nil {
+			return 0, false
+		}
+	case float64:
+		amount = v
+	case int:
+		amount = float64(v)
+	case int64:
+		amount = float64(v)
+	default:
+		return 0, false
+	}
+	return amount, amount >= 0 && !math.IsInf(amount, 0)
 }
 
 func modelFamilyFromLimit(limit map[string]any) string {

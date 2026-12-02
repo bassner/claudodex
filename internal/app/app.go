@@ -383,6 +383,15 @@ func usage(ctx context.Context, cfg Config) int {
 	printUsageWindow(cfg.Stdout, "five_hour", mapped["five_hour"])
 	printUsageWindow(cfg.Stdout, "seven_day", mapped["seven_day"])
 	printCodexModelUsageWindows(cfg.Stdout, cfg.Models, mapped)
+	if extra, ok := mapped["extra_usage"].(map[string]any); ok {
+		if limit, ok := extra["monthly_limit"].(float64); ok {
+			if extra["currency"] == "USD" {
+				fmt.Fprintf(cfg.Stdout, "monthly spend limit: $%.2f USD\n", limit/100)
+			} else {
+				fmt.Fprintf(cfg.Stdout, "monthly spend limit: %g credits\n", limit)
+			}
+		}
+	}
 	if tier, _ := mapped["service_tier"].(string); tier != "" {
 		fmt.Fprintf(cfg.Stdout, "service_tier: %s\n", tier)
 	}

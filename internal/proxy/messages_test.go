@@ -2518,7 +2518,7 @@ func TestUsageFetchesWhamUsageAndMapsResponse(t *testing.T) {
 				"secondary_window":{"used_percent":34,"limit_window_seconds":604800,"reset_at":1770500000}
 			},
 			"credits":{"has_credits":true,"unlimited":false},
-			"spend_control":{"individual_limit":null}
+			"spend_control":{"individual_limit":{"unit":"usd","limit":"20.05","used":"12.34","used_percent":62}}
 		}`))
 	}))
 	defer upstream.Close()
@@ -2549,7 +2549,8 @@ func TestUsageFetchesWhamUsageAndMapsResponse(t *testing.T) {
 		t.Fatalf("five_hour = %#v", five)
 	}
 	extra := body["extra_usage"].(map[string]any)
-	if extra["is_enabled"] != true {
+	if extra["is_enabled"] != true || extra["currency"] != "USD" || extra["monthly_limit"] != float64(2005) ||
+		extra["used_credits"] != float64(1234) || extra["utilization"] != float64(62) {
 		t.Fatalf("extra_usage = %#v", extra)
 	}
 }

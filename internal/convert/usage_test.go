@@ -125,3 +125,34 @@ func TestCodexUsageToClaudeAllowsMissingFiveHourWindow(t *testing.T) {
 		})
 	}
 }
+func TestCodexUsageSpendLimitUnits(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       any
+		currency    string
+		limit, used any
+		utilization any
+	}{
+		{"USD in cents", map[string]any{"unit": "usd", "limit": "20.05", "used": "12.34", "used_percent": 62}, "USD", float64(2005), float64(1234), float64(62)},
+		{"credit", map[string]any{"unit": "credit", "limit": "50", "used": "7"}, "", float64(50), nil, nil},
+		{"omitted unit", map[string]any{"limit": "8"}, "", float64(8), nil, nil},
+		{"null unit", map[string]any{"unit": nil, "limit": "8"}, "", float64(8), nil, nil},
+		{"unknown unit", map[string]any{"unit": "tokens", "limit": "8"}, "", nil, nil, nil},
+		{"null", nil, "", nil, nil, nil},
+		{"legacy scalar", float64(20), "", float64(20), nil, nil},
+		{"legacy zero", float64(0), "", float64(0), nil, nil},
+		{"USD zero", map[string]any{"unit": "usd", "limit": "0", "used": "0"}, "USD", float64(0), float64(0), nil},
+		{"invalid values", map[string]any{"unit": "usd", "limit": "NaN", "used": "Inf", "used_percent": -2}, "USD", nil, nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := CodexUsageToClaude(map[string]any{
+				"spend_control": map[string]any{"individual_limit": tt.input},
+			})["extra_usage"].(map[string]any)
+			if currency, _ := got["currency"].(string); currency != tt.currency ||
+				got["monthly_limit"] != tt.limit || got["used_credits"] != tt.used || got["utilization"] != tt.utilization {
+				t.Fatalf("extra_usage = %#v", got)
+			}
+		})
+	}
+}
