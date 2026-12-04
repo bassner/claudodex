@@ -375,6 +375,50 @@ func TestStreamReducerDoesNotDuplicateReasoningSummaryDoneFromCompletedItem(t *t
 	}
 }
 
+func TestStreamReducerPreservesSummaryPartsAcrossReasoningItems(t *testing.T) {
+	reducer := NewStreamReducer("msg_1", "claude-sonnet-4-6")
+	var events []AnthropicSSE
+	for _, raw := range []string{
+		`{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","summary_index":0,"delta":"first streamed part"}`,
+		`{"type":"response.reasoning_summary_text.done","item_id":"rs_1","summary_index":0,"text":"first streamed part"}`,
+		`{"type":"response.reasoning_summary_part.done","item_id":"rs_1","summary_index":1,"part":{"type":"summary_text","text":"second completed part"}}`,
+		`{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[{"text":"first streamed part"},{"text":"second completed part"}]}}`,
+		`{"type":"response.output_text.delta","delta":"status"}`,
+		`{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"status"}]}}`,
+		`{"type":"response.reasoning_summary_text.delta","item_id":"rs_2","summary_index":0,"delta":"another streamed part"}`,
+		`{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_2","summary":[{"text":"another streamed part"},{"text":"another completed part"}]}}`,
+		`{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"answer"}]}}`,
+		`{"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5}}}`,
+	} {
+		next, err := reducer.Reduce(json.RawMessage(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, next...)
+	}
+	message, errEvent := AssembleMessage(events, "", "claude-sonnet-4-6")
+	if errEvent != nil {
+		t.Fatalf("unexpected error event: %#v", errEvent)
+	}
+	content := message["content"].([]map[string]any)
+	want := []struct{ field, value string }{
+		{"thinking", "first streamed part"},
+		{"thinking", "second completed part"},
+		{"text", "status"},
+		{"thinking", "another streamed part"},
+		{"thinking", "another completed part"},
+		{"text", "answer"},
+	}
+	if len(content) != len(want) {
+		t.Fatalf("content = %#v", content)
+	}
+	for i, block := range want {
+		if content[i][block.field] != block.value {
+			t.Fatalf("block %d = %#v, want %s %q", i, content[i], block.field, block.value)
+		}
+	}
+}
+
 func TestStreamReducerStreamsToolArgumentsAsDeltas(t *testing.T) {
 	reducer := NewStreamReducer("msg_1", "claude-opus-4-6")
 	var events []AnthropicSSE
@@ -411,11 +455,13 @@ func TestStreamReducerStreamsToolArgumentsAsDeltas(t *testing.T) {
 func TestStreamReducerConvertsWebSearchCallAndCitations(t *testing.T) {
 	reducer := NewStreamReducer("msg_1", "claude-haiku-4-5")
 	var events []AnthropicSSE
+	var streamed []string
 	for _, raw := range []string{
 		`{"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}}`,
-		`{"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"official Go website","sources":[{"type":"url","title":"The Go Programming Language","url":"https://go.dev/"}]}}}`,
+		`{"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"official Go website","sources":[]}}}`,
 		`{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg"}}`,
-		`{"type":"response.output_text.delta","output_index":1,"delta":"The official site is go.dev."}`,
+		`{"type":"response.output_text.delta","output_index":1,"delta":"The official site is "}`,
+		`{"type":"response.output_text.delta","output_index":1,"delta":"go.dev."}`,
 		`{"type":"response.output_text.annotation.added","output_index":1,"annotation":{"type":"url_citation","title":"The Go Programming Language","url":"https://go.dev/"}}`,
 		`{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg","content":[{"type":"output_text","text":"The official site is go.dev.","annotations":[{"type":"url_citation","title":"The Go Programming Language","url":"https://go.dev/"}]}]}}`,
 		`{"type":"response.completed","response":{"stop_reason":"completed","usage":{"input_tokens":10,"output_tokens":4}}}`,
@@ -424,7 +470,21 @@ func TestStreamReducerConvertsWebSearchCallAndCitations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if strings.Contains(raw, `"type":"response.output_text.delta"`) {
+			for _, event := range next {
+				delta, _ := event.Data["delta"].(map[string]any)
+				if delta["type"] == "text_delta" {
+					streamed = append(streamed, delta["text"].(string))
+				}
+				if event.Event == "message_delta" || event.Event == "message_stop" {
+					t.Fatalf("web-search text emitted an early message event: %#v", event)
+				}
+			}
+		}
 		events = append(events, next...)
+	}
+	if got := strings.Join(streamed, "|"); got != "The official site is |go.dev." {
+		t.Fatalf("web-search text deltas were buffered or coalesced: %q", got)
 	}
 	message, errEvent := AssembleMessage(events, "", "claude-haiku-4-5")
 	if errEvent != nil {
@@ -445,11 +505,16 @@ func TestStreamReducerConvertsWebSearchCallAndCitations(t *testing.T) {
 		t.Fatalf("web search result = %#v", result)
 	}
 	hits, ok := result["content"].([]map[string]any)
-	if !ok || len(hits) != 1 || hits[0]["title"] != "The Go Programming Language" || hits[0]["url"] != "https://go.dev/" {
-		t.Fatalf("hits = %#v", result["content"])
+	if !ok || len(hits) != 0 {
+		t.Fatalf("search result should precede the answer and its late citations: %#v", result["content"])
 	}
 	if content[2]["type"] != "text" || content[2]["text"] != "The official site is go.dev." {
 		t.Fatalf("text = %#v", content[2])
+	}
+	citations, _ := content[2]["citations"].([]map[string]any)
+	if len(citations) != 1 || citations[0]["type"] != "web_search_result_location" ||
+		citations[0]["title"] != "The Go Programming Language" || citations[0]["url"] != "https://go.dev/" {
+		t.Fatalf("late citation missing or duplicated: %#v", citations)
 	}
 	if message["stop_reason"] != "end_turn" {
 		t.Fatalf("stop_reason = %#v", message["stop_reason"])
@@ -488,7 +553,7 @@ func TestStreamReducerAssociatesSourcesWithMultiplePendingWebSearches(t *testing
 		t.Fatalf("second hits = %#v", secondHits)
 	}
 	if content[4]["type"] != "text" || content[4]["text"] != "combined answer" {
-		t.Fatalf("buffered completion text = %#v", content[4])
+		t.Fatalf("streamed completion text = %#v", content[4])
 	}
 }
 

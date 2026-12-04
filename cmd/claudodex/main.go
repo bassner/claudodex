@@ -8,7 +8,7 @@ import (
 	"github.com/bassner/claudodex/internal/selfupdate"
 )
 
-var version = "0.5.21"
+var version = "0.5.22"
 var installMethod = "unknown"
 
 func main() {

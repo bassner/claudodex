@@ -43,11 +43,9 @@ type StreamReducer struct {
 	textSawDelta        bool
 	thinkingActive      bool
 	thinkingIndex       int
-	thinkingSawDelta    bool
-	thinkingSawSummary  bool
+	thinkingSeenParts   map[int]bool
 	thinkingSummaryPart int
 	thinkingPending     string
-	thinkingBlocks      int
 	visibleBlocks       int
 	outputChars         int
 	toolByOutput        map[int]*toolStreamState
@@ -57,7 +55,6 @@ type StreamReducer struct {
 	webSearchByItemID   map[string]*webSearchStreamState
 	webSearches         []*webSearchStreamState
 	webSearchHits       []map[string]any
-	webSearchText       strings.Builder
 	webSearchMaxUses    int
 	webSearchUses       int
 	usage               Usage
@@ -125,6 +122,7 @@ func NewStreamReducerWithOptions(messageID, model string, opts StreamReducerOpti
 		webSearchMaxUses:    opts.WebSearchMaxUses,
 		textIndex:           -1,
 		thinkingIndex:       -1,
+		thinkingSeenParts:   map[int]bool{},
 		thinkingSummaryPart: -1,
 		toolByOutput:        map[int]*toolStreamState{},
 		toolByItemID:        map[string]*toolStreamState{},
@@ -144,8 +142,7 @@ func (r *StreamReducer) NeedsFollowUp() bool {
 func (r *StreamReducer) ContinueSampling() {
 	r.needsFollowUp = false
 	r.textSawDelta = false
-	r.thinkingSawDelta = false
-	r.thinkingSawSummary = false
+	clear(r.thinkingSeenParts)
 	r.thinkingSummaryPart = -1
 }
 
@@ -229,35 +226,34 @@ func (r *StreamReducer) ReduceNamed(name string, raw json.RawMessage) ([]Anthrop
 			}
 		case "function_call", "output_tool_call":
 			events = append(events, r.stopThinkingBlock()...)
-			events = append(events, r.flushPendingWebSearchOutput()...)
+			events = append(events, r.stopTextBlock()...)
+			events = append(events, r.emitPendingWebSearchResults()...)
 			events = append(events, r.ensureToolBlock(event, item)...)
 		case "web_search_call":
 			r.webSearchStateForItem(item)
 		}
 	case "response.reasoning_summary_text.delta":
-		delta := stringField(event["delta"])
-		if delta != "" {
-			events = append(events, r.appendThinkingSummary(delta, intField(event["summary_index"], 0))...)
-			r.thinkingSawDelta = true
-		}
+		events = append(events, r.appendThinkingSummary(stringField(event["delta"]), intField(event["summary_index"], 0))...)
 	case "response.reasoning_summary_part.added":
 		events = append(events, r.startThinkingSummaryPart(intField(event["summary_index"], 0))...)
-	case "response.reasoning_summary_text.done":
-		if !r.thinkingSawDelta {
+	case "response.reasoning_summary_text.done", "response.reasoning_summary_part.done":
+		index := intField(event["summary_index"], 0)
+		if !r.thinkingSeenParts[index] {
 			text := stringField(event["text"])
-			if text != "" {
-				events = append(events, r.appendThinkingSummary(text, intField(event["summary_index"], 0))...)
+			if part, _ := event["part"].(map[string]any); text == "" && part != nil {
+				text = stringField(part["text"])
 			}
+			events = append(events, r.appendThinkingSummary(text, index)...)
 		}
 	case "response.output_text.delta":
 		text := stringField(event["delta"])
 		if text != "" {
-			if r.hasPendingWebSearchResults() {
-				r.webSearchText.WriteString(text)
-				r.outputChars += len(text)
-				break
-			}
 			events = append(events, r.stopThinkingBlock()...)
+			if !r.textActive && r.hasPendingWebSearchResults() {
+				// Claude expects the answer to be the last block. Emit search
+				// results before opening it and attach later URLs as citations.
+				events = append(events, r.emitPendingWebSearchResults()...)
+			}
 			events = append(events, r.ensureTextBlock()...)
 			events = append(events, contentBlockDelta(r.textIndex, map[string]any{
 				"type": "text_delta",
@@ -267,12 +263,12 @@ func (r *StreamReducer) ReduceNamed(name string, raw json.RawMessage) ([]Anthrop
 			r.outputChars += len(text)
 		}
 	case "response.output_text.done":
-		if !r.hasPendingWebSearchResults() {
+		if r.webSearchUses == 0 {
 			events = append(events, r.stopTextBlock()...)
 		}
 	case "response.output_text.annotation.added":
 		annotation, _ := event["annotation"].(map[string]any)
-		r.addWebSearchHit(annotation)
+		events = append(events, r.addWebSearchHit(annotation)...)
 	case "response.function_call_arguments.delta":
 		events = append(events, r.stopThinkingBlock()...)
 		state := r.toolStateForEvent(event)
@@ -310,24 +306,23 @@ func (r *StreamReducer) ReduceNamed(name string, raw json.RawMessage) ([]Anthrop
 		item, _ := event["item"].(map[string]any)
 		switch itemType(item) {
 		case "reasoning":
-			if !r.thinkingSawSummary {
-				events = append(events, r.appendReasoningItemSummary(item)...)
-			}
+			events = append(events, r.appendReasoningItemSummary(item)...)
+			events = append(events, r.stopThinkingBlock()...)
+			clear(r.thinkingSeenParts)
+			r.thinkingSummaryPart = -1
 		case "message", "output_text":
 			events = append(events, r.stopThinkingBlock()...)
+			events = append(events, r.addWebSearchHitsFromItem(item)...)
 			if r.hasPendingWebSearchResults() {
-				if r.webSearchText.Len() == 0 {
-					r.webSearchText.WriteString(outputTextFromItem(item))
-				}
-				r.addWebSearchHitsFromItem(item)
 				events = append(events, r.emitPendingWebSearchResults()...)
-				events = append(events, r.emitBufferedWebSearchText()...)
-			} else {
-				events = append(events, r.finishMessageItem(item)...)
 			}
+			events = append(events, r.finishMessageItem(item)...)
+			r.textSawDelta = false
+			r.webSearchHits = nil
 		case "function_call", "output_tool_call":
 			events = append(events, r.stopThinkingBlock()...)
-			events = append(events, r.flushPendingWebSearchOutput()...)
+			events = append(events, r.stopTextBlock()...)
+			events = append(events, r.emitPendingWebSearchResults()...)
 			state := r.toolStateForItem(event, item)
 			events = append(events, r.startToolState(state)...)
 			if args := stringField(item["arguments"]); args != "" && !state.sawDelta {
@@ -438,13 +433,15 @@ func (r *StreamReducer) ensureTextBlock() []AnthropicSSE {
 const openAIReasoningSummarySignature = "claudodex_openai_reasoning_summary"
 
 func (r *StreamReducer) appendThinkingSummary(text string, summaryPart int) []AnthropicSSE {
-	if text == "" || r.textActive || r.toolBlocks > 0 || r.visibleBlocks > r.thinkingBlocks {
+	if text == "" {
 		return nil
 	}
-	var events []AnthropicSSE
-	if r.thinkingActive && summaryPart > r.thinkingSummaryPart {
+	events := r.stopTextBlock()
+	if r.thinkingSummaryPart >= 0 && summaryPart != r.thinkingSummaryPart {
 		events = append(events, r.stopThinkingBlock()...)
 	}
+	r.thinkingSummaryPart = summaryPart
+	r.thinkingSeenParts[summaryPart] = true
 	r.thinkingPending += text
 	events = append(events, r.consumeThinkingSummary(summaryPart, false)...)
 	return events
@@ -502,7 +499,6 @@ func (r *StreamReducer) emitThinkingSummaryText(text string, summaryPart int) []
 		"type":     "thinking_delta",
 		"thinking": text,
 	}))
-	r.thinkingSawSummary = true
 	r.outputChars += len(text)
 	return events
 }
@@ -539,9 +535,9 @@ func (r *StreamReducer) appendReasoningItemSummary(item map[string]any) []Anthro
 	var events []AnthropicSSE
 	summary, _ := item["summary"].([]any)
 	for index, raw := range summary {
-		part, _ := raw.(map[string]any)
-		if text := stringField(part["text"]); text != "" {
-			events = append(events, r.appendThinkingSummary(text, index)...)
+		if !r.thinkingSeenParts[index] {
+			part, _ := raw.(map[string]any)
+			events = append(events, r.appendThinkingSummary(stringField(part["text"]), index)...)
 		}
 	}
 	return events
@@ -560,7 +556,6 @@ func (r *StreamReducer) closeThinkingBlock() []AnthropicSSE {
 	r.thinkingActive = false
 	r.thinkingIndex = -1
 	r.visibleBlocks++
-	r.thinkingBlocks++
 	return []AnthropicSSE{
 		contentBlockDelta(index, map[string]any{
 			"type":      "signature_delta",
@@ -677,36 +672,38 @@ func (r *StreamReducer) emitWebSearchUse(state *webSearchStreamState) []Anthropi
 	return events
 }
 
-func (r *StreamReducer) addWebSearchHitsFromItem(item map[string]any) {
+func (r *StreamReducer) addWebSearchHitsFromItem(item map[string]any) []AnthropicSSE {
+	var events []AnthropicSSE
 	content, _ := item["content"].([]any)
 	for _, rawPart := range content {
 		part, _ := rawPart.(map[string]any)
 		annotations, _ := part["annotations"].([]any)
 		for _, rawAnnotation := range annotations {
 			annotation, _ := rawAnnotation.(map[string]any)
-			r.addWebSearchHit(annotation)
+			events = append(events, r.addWebSearchHit(annotation)...)
 		}
 	}
+	return events
 }
 
-func (r *StreamReducer) addWebSearchHit(annotation map[string]any) {
+func (r *StreamReducer) addWebSearchHit(annotation map[string]any) []AnthropicSSE {
 	if annotation == nil {
-		return
+		return nil
 	}
 	if nested, _ := annotation["url_citation"].(map[string]any); nested != nil {
 		annotation = nested
 	}
 	typ := strings.ToLower(stringField(annotation["type"]))
 	if typ != "" && typ != "url_citation" {
-		return
+		return nil
 	}
 	url := stringField(annotation["url"])
 	if url == "" {
-		return
+		return nil
 	}
 	for _, hit := range r.webSearchHits {
 		if hit["url"] == url {
-			return
+			return nil
 		}
 	}
 	title := stringField(annotation["title"])
@@ -719,6 +716,19 @@ func (r *StreamReducer) addWebSearchHit(annotation map[string]any) {
 		"url":               url,
 		"encrypted_content": "",
 	})
+	if !r.textActive {
+		return nil
+	}
+	return []AnthropicSSE{contentBlockDelta(r.textIndex, map[string]any{
+		"type": "citations_delta",
+		"citation": map[string]any{
+			"type":            "web_search_result_location",
+			"url":             url,
+			"title":           title,
+			"cited_text":      stringField(annotation["cited_text"]),
+			"encrypted_index": "",
+		},
+	})}
 }
 
 func webSearchHitsFromAction(item map[string]any) []map[string]any {
@@ -808,25 +818,6 @@ func (r *StreamReducer) hasPendingWebSearchResults() bool {
 		}
 	}
 	return false
-}
-
-func (r *StreamReducer) emitBufferedWebSearchText() []AnthropicSSE {
-	text := r.webSearchText.String()
-	r.webSearchText.Reset()
-	if text == "" {
-		return nil
-	}
-	events := r.ensureTextBlock()
-	events = append(events, contentBlockDelta(r.textIndex, map[string]any{
-		"type": "text_delta",
-		"text": text,
-	}))
-	return append(events, r.stopTextBlock()...)
-}
-
-func (r *StreamReducer) flushPendingWebSearchOutput() []AnthropicSSE {
-	events := r.emitPendingWebSearchResults()
-	return append(events, r.emitBufferedWebSearchText()...)
 }
 
 func (r *StreamReducer) toolStateForEvent(event map[string]any) *toolStreamState {
@@ -1062,7 +1053,7 @@ func (r *StreamReducer) finish(event map[string]any, forcedStop string) []Anthro
 	for _, state := range states {
 		events = append(events, r.stopToolState(state)...)
 	}
-	events = append(events, r.flushPendingWebSearchOutput()...)
+	events = append(events, r.emitPendingWebSearchResults()...)
 	r.usage = r.usageForFinish(event)
 	stopReason := forcedStop
 	if stopReason == "" {
@@ -1485,6 +1476,7 @@ type assembledBlock struct {
 	ID        string
 	Name      string
 	Args      strings.Builder
+	Citations []map[string]any
 	Raw       map[string]any
 }
 
@@ -1528,6 +1520,9 @@ func AssembleMessage(events []AnthropicSSE, messageID, model string) (map[string
 			switch blocks[index].Type {
 			case "text":
 				blocks[index].Text.WriteString(stringField(delta["text"]))
+				if citation, _ := delta["citation"].(map[string]any); citation != nil {
+					blocks[index].Citations = append(blocks[index].Citations, citation)
+				}
 			case "thinking":
 				blocks[index].Text.WriteString(stringField(delta["thinking"]))
 				blocks[index].Signature.WriteString(stringField(delta["signature"]))
@@ -1547,7 +1542,11 @@ func AssembleMessage(events []AnthropicSSE, messageID, model string) (map[string
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
-			content = append(content, map[string]any{"type": "text", "text": block.Text.String()})
+			text := map[string]any{"type": "text", "text": block.Text.String()}
+			if len(block.Citations) > 0 {
+				text["citations"] = block.Citations
+			}
+			content = append(content, text)
 		case "thinking":
 			content = append(content, map[string]any{
 				"type":      "thinking",
