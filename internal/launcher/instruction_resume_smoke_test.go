@@ -110,6 +110,16 @@ func TestInstalledClaudeInstructionResume(t *testing.T) {
 			return
 		}
 		if !websocket.IsWebSocketUpgrade(r) {
+			// Title helpers use their own HTTP request. The Read loop must
+			// still run on a persistent WebSocket.
+			var request map[string]any
+			if r.Method == http.MethodPost && json.NewDecoder(r.Body).Decode(&request) == nil && nativeCatalogIsSessionTitle(request) {
+				mu.Lock()
+				helperRequests++
+				mu.Unlock()
+				nativeCatalogText(w, `{"title":"Native instruction resume"}`)
+				return
+			}
 			fail("native instruction acceptance requires actual WebSocket response.create requests; got %s", r.Method)
 			http.Error(w, "WebSocket required", http.StatusBadRequest)
 			return

@@ -141,6 +141,10 @@ func TestInstalledClaudeAgentIsolationLifecycle(t *testing.T) {
 		mu.Lock()
 		observations = append(observations, observation{ThreadID: thread, ParentID: parent, Request: request})
 		mu.Unlock()
+		if parent == "" && request["model"] == modelconfig.DefaultHaikuModel && nativeCatalogIsSessionTitle(request) {
+			nativeCatalogText(w, `{"title":"Native agent isolation"}`)
+			return
+		}
 		if parent != "" {
 			input, _ := json.Marshal(request["input"])
 			switch {

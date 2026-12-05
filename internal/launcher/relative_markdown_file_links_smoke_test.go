@@ -23,6 +23,22 @@ func TestClaudeRelativeMarkdownFileLinksChild(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	defer func() { _ = os.WriteFile(os.Getenv("CLAUDODEX_LINK_TEST_CHILD_DONE"), nil, 0o600) }()
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(os.Getenv("CLAUDODEX_LINK_TEST_SHUTDOWN")); err == nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
 	err := (ProcessLauncher{}).Launch(ctx, []string{"--model", "opus", "--dangerously-skip-permissions", "--system-prompt", "Local synthetic Markdown-link acceptance fixture.", "Show the local file links."}, Config{
 		Version: "smoke", Home: os.Getenv("CLAUDODEX_LINK_TEST_HOME"), CodexBaseURL: os.Getenv("CLAUDODEX_LINK_TEST_BACKEND"), Interactive: true,
 	})
@@ -98,6 +114,7 @@ func TestInstalledClaudeRelativeMarkdownFileLinks(t *testing.T) {
 	defer os.RemoveAll(socketDir)
 	socket := filepath.Join(socketDir, "tmux.sock")
 	rawPath, ready := filepath.Join(artifacts, "terminal.raw"), filepath.Join(socketDir, "ready")
+	childDone, shutdown := filepath.Join(socketDir, "child.done"), filepath.Join(socketDir, "shutdown")
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
 	defer cancel()
 	// Wait for pipe-pane before launching Claude so every OSC8 byte is captured.
@@ -105,6 +122,7 @@ func TestInstalledClaudeRelativeMarkdownFileLinks(t *testing.T) {
 	for key, value := range map[string]string{
 		"HOME": userHome, "CLAUDE_CONFIG_DIR": "", "CLAUDE_SECURESTORAGE_CONFIG_DIR": "", "CLAUDODEX_DISABLE_REAL_CLAUDE_BRIDGE_AUTH": "1",
 		"CLAUDODEX_LINK_TEST_CHILD": "1", "CLAUDODEX_LINK_TEST_HOME": home, "CLAUDODEX_LINK_TEST_BACKEND": upstream.URL, "CLAUDODEX_CODEX_BASE_URL": upstream.URL,
+		"CLAUDODEX_LINK_TEST_CHILD_DONE": childDone, "CLAUDODEX_LINK_TEST_SHUTDOWN": shutdown,
 		"CLAUDODEX_DISABLE_CODEX_WEBSOCKET": "1", "CLAUDODEX_DISABLE_CLAUDE_PATCH": "", "TERM": "xterm-256color", "FORCE_HYPERLINK": "1",
 	} {
 		command += " " + key + "=" + shellQuote(value)
@@ -114,15 +132,21 @@ func TestInstalledClaudeRelativeMarkdownFileLinks(t *testing.T) {
 		t.Fatalf("start private terminal: %v: %s", err, output)
 	}
 	defer func() {
-		_ = exec.Command(tmux, "-S", socket, "send-keys", "-t", "links:0.0", "C-d").Run()
-		deadline := time.Now().Add(8 * time.Second)
+		defer func() { _ = exec.Command(tmux, "-S", socket, "kill-server").Run() }()
+		// The launcher flushes settings back to the fixture home on shutdown.
+		// Wait for that work before Go removes its temporary directories.
+		if err := os.WriteFile(shutdown, nil, 0o600); err != nil {
+			t.Error(err)
+			return
+		}
+		deadline := time.Now().Add(12 * time.Second)
 		for time.Now().Before(deadline) {
-			if exec.Command(tmux, "-S", socket, "has-session", "-t", "links").Run() != nil {
+			if _, err := os.Stat(childDone); err == nil {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		_ = exec.Command(tmux, "-S", socket, "kill-server").Run()
+		t.Error("native link fixture did not finish launcher shutdown before cleanup")
 	}()
 	if output, err := exec.CommandContext(ctx, tmux, "-S", socket, "pipe-pane", "-o", "-t", "links:0.0", "cat > "+shellQuote(rawPath)).CombinedOutput(); err != nil {
 		t.Fatalf("capture raw terminal: %v: %s", err, output)

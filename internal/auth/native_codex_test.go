@@ -68,20 +68,20 @@ func TestNativeClaimsRejectUnknownIssuerAndMissingIdentity(t *testing.T) {
 
 func TestNativeConfigRejectsEndpointAndProviderOverrides(t *testing.T) {
 	config := nativeFixtureConfig()
-	if storage, err := validateNativeConfig(config); err != nil || storage != "file" {
+	if storage, err := validateNativeConfig(config, false); err != nil || storage != "file" {
 		t.Fatalf("storage=%s err=%v", storage, err)
 	}
 	for _, key := range []string{"model_provider", "openai_base_url", "chatgpt_base_url", "forced_login_method"} {
 		t.Run(key, func(t *testing.T) {
 			config := nativeFixtureConfig()
 			config[key] = json.RawMessage(`"unsafe"`)
-			if _, err := validateNativeConfig(config); err == nil {
+			if _, err := validateNativeConfig(config, false); err == nil {
 				t.Fatal("unsafe config accepted")
 			}
 		})
 	}
 	config["model_providers"] = json.RawMessage(`{"openai":{"base_url":"https://example.invalid"}}`)
-	if _, err := validateNativeConfig(config); err == nil {
+	if _, err := validateNativeConfig(config, false); err == nil {
 		t.Fatal("custom built-in provider accepted")
 	}
 }
@@ -160,6 +160,32 @@ func TestNativeRPCReadsAccessWithoutPersistingAndValidatesProtocol(t *testing.T)
 	}
 }
 
+func TestNativeRPCManagedProviderRouting(t *testing.T) {
+	for _, test := range []struct{ mode, wantError string }{
+		{"managed-openai", ""},
+		{"managed-excluded", "managed provider policy does not permit the built-in OpenAI provider"},
+		{"managed-no-proof", "without a verified managed provider allowlist"},
+		{"managed-custom-endpoint", "managed ChatGPT endpoint is unsafe"},
+		{"managed-explicit-endpoint", "effective chatgpt_base_url is unsafe"},
+		{"managed-provider-override", "OpenAI provider overrides cannot be used"},
+		{"managed-login-excluded", "policy does not permit native ChatGPT login reuse"},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			installNativeFixture(t, test.mode)
+			home := t.TempDir()
+			writeNativeMetadata(t, filepath.Join(home, "auth.json"), nativeJWT(t, "user", "account", nil))
+			file, err := readNativeCodex(context.Background(), home, false)
+			if test.wantError == "" {
+				if err != nil || file.Source != SourceCodex || file.Tokens.AccessToken == "" {
+					t.Fatalf("managed OpenAI default route failed: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), test.wantError) || file.Tokens.AccessToken != "" {
+				t.Fatalf("wanted rejection before token export containing %q, got %v", test.wantError, err)
+			}
+		})
+	}
+}
+
 func TestNativeRPCCancelsOwnedProcess(t *testing.T) {
 	installNativeFixture(t, "hang")
 	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Millisecond)
@@ -221,8 +247,39 @@ func TestNativeRPCSubprocess(t *testing.T) {
 			if mode == "bad-config" {
 				config["model_provider"] = json.RawMessage(`"custom"`)
 			}
+			if strings.HasPrefix(mode, "managed-") {
+				delete(config, "openai_base_url")
+				config["chatgpt_base_url"] = json.RawMessage(`null`)
+				switch mode {
+				case "managed-excluded":
+					config["model_provider"] = json.RawMessage(`"custom"`)
+				case "managed-explicit-endpoint":
+					config["chatgpt_base_url"] = json.RawMessage(`"https://example.invalid"`)
+				case "managed-provider-override":
+					config["model_providers"] = json.RawMessage(`{"openai":{"base_url":"https://example.invalid"}}`)
+				}
+			}
 			result = map[string]any{"config": config}
+		case "configRequirements/read":
+			requirements := map[string]any{"allowedModelProviders": []string{"openai", "custom"}}
+			switch mode {
+			case "managed-excluded":
+				requirements["allowedModelProviders"] = []string{"custom"}
+			case "managed-no-proof":
+				requirements = nil
+			case "managed-custom-endpoint":
+				requirements["chatgptBaseUrl"] = "https://example.invalid"
+			case "managed-login-excluded":
+				requirements["allowedLoginMethods"] = []string{"apiKey"}
+			case "managed-openai", "managed-explicit-endpoint", "managed-provider-override":
+			default:
+				os.Exit(6)
+			}
+			result = map[string]any{"requirements": requirements}
 		case "account/read":
+			if strings.HasPrefix(mode, "managed-") && mode != "managed-openai" {
+				os.Exit(7)
+			}
 			kind, email := "chatgpt", "fixture@example.invalid"
 			if mode == "api-key" {
 				kind = "apiKey"

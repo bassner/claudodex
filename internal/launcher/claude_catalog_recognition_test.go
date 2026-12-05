@@ -13,6 +13,7 @@ func TestCatalogRecognitionOverlayRequiresExactRegisteredIdentity(t *testing.T) 
 	for _, test := range []struct{ version, sha, function, matches string }{
 		{"2.1.314", claude314SHA, "kat", "uv"},
 		{"2.1.316", claude316SHA, "tlt", "wv"},
+		{"2.1.337", claude337SHA, "zLt", "rD"},
 		{"2.1.336", claude336SHA, "sIt", "TM"},
 		{"2.1.334", claude334SHA, "BTt", "fL"},
 		{"2.1.333", claude333SHA, "Ikt", "kP"},
@@ -36,6 +37,9 @@ func TestCatalogRecognitionOverlayRequiresExactRegisteredIdentity(t *testing.T) 
 			}
 			if test.version == "2.1.336" || test.version == "2.1.330" || test.version == "2.1.329" {
 				original = strings.ReplaceAll(original, "(n)=>n!==void 0&&"+test.matches+"(n,e)", "(r)=>r!==void 0&&"+test.matches+"(r,e)")
+			}
+			if test.version == "2.1.337" {
+				original = `function zLt(e){return[r.ANTHROPIC_DEFAULT_FABLE_MODEL,r.ANTHROPIC_DEFAULT_OPUS_MODEL,r.ANTHROPIC_DEFAULT_SONNET_MODEL,r.ANTHROPIC_DEFAULT_HAIKU_MODEL].some((o)=>o!==void 0&&rD(o,e))}`
 			}
 			data := []byte(original)
 			if !patchClaudeCatalogRecognition(data, claudeSource{Version: test.version, SHA256: "wrong"}) || string(data) != original {

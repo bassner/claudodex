@@ -85,6 +85,17 @@ func nativeCatalogText(w http.ResponseWriter, text string) {
 	_, _ = fmt.Fprintf(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_catalog\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"item_catalog\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":%q}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"item_catalog\",\"content\":[{\"type\":\"output_text\",\"text\":%q}]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"stop_reason\":\"stop\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n", text, text)
 }
 
+// Interactive Claude can request a session title concurrently with the first
+// user turn. Identify that structured helper so it cannot consume a main turn
+// in the fake backend.
+func nativeCatalogIsSessionTitle(request map[string]any) bool {
+	text, _ := request["text"].(map[string]any)
+	format, _ := text["format"].(map[string]any)
+	schema, _ := format["schema"].(map[string]any)
+	properties, _ := schema["properties"].(map[string]any)
+	return format["type"] == "json_schema" && len(properties) == 1 && properties["title"] != nil
+}
+
 func TestInstalledClaudeCatalogStartupFakeUpstream(t *testing.T) {
 	version := nativeCatalogRequire(t)
 	home, userHome, work := t.TempDir(), t.TempDir(), t.TempDir()

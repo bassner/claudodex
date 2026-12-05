@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -59,7 +60,14 @@ func readNativeCodex(ctx context.Context, home string, refresh bool) (File, erro
 	if err := server.request("config/read", map[string]any{"includeLayers": false, "cwd": home}, &config); err != nil {
 		return File{}, err
 	}
-	storage, err := validateNativeConfig(config.Config)
+	managedDefaultRoute := false
+	if config.Config != nil && (nativeEndpointUnset(config.Config["openai_base_url"]) || nativeEndpointUnset(config.Config["chatgpt_base_url"])) {
+		if err := server.verifyNativeManagedRoute(); err != nil {
+			return File{}, err
+		}
+		managedDefaultRoute = true
+	}
+	storage, err := validateNativeConfig(config.Config, managedDefaultRoute)
 	if err != nil {
 		return File{}, err
 	}
@@ -173,11 +181,48 @@ func readNativeResidencyOnce(path string, access Claims) (bool, error) {
 	return claims.FedRAMP, nil
 }
 
-func validateNativeConfig(config map[string]json.RawMessage) (string, error) {
+func nativeEndpointUnset(raw json.RawMessage) bool {
+	return len(raw) == 0 || string(raw) == "null"
+}
+
+func (s *nativeRPC) verifyNativeManagedRoute() error {
+	var policy struct {
+		Requirements *struct {
+			AllowedModelProviders []string `json:"allowedModelProviders"`
+			AllowedLoginMethods   []string `json:"allowedLoginMethods"`
+			ModelProvider         string   `json:"modelProvider"`
+			ChatGPTBaseURL        string   `json:"chatgptBaseUrl"`
+		} `json:"requirements"`
+	}
+	// Managed provider allowlists remove the explicit URL overrides. Check
+	// the app server's effective policy before relying on its built-in route.
+	if err := s.request("configRequirements/read", nil, &policy); err != nil {
+		return fmt.Errorf("Codex managed provider policy could not be verified for native login reuse: %w", err)
+	}
+	r := policy.Requirements
+	if r == nil || r.AllowedModelProviders == nil {
+		return fmt.Errorf("Codex endpoints are unset without a verified managed provider allowlist")
+	}
+	if !slices.Contains(r.AllowedModelProviders, "openai") || (r.ModelProvider != "" && r.ModelProvider != "openai") {
+		return fmt.Errorf("Codex managed provider policy does not permit the built-in OpenAI provider for native login reuse")
+	}
+	if r.AllowedLoginMethods != nil && !slices.Contains(r.AllowedLoginMethods, "chatgpt") {
+		return fmt.Errorf("Codex managed policy does not permit native ChatGPT login reuse")
+	}
+	if r.ChatGPTBaseURL != "" && r.ChatGPTBaseURL != nativeChatGPTBase {
+		return fmt.Errorf("Codex managed ChatGPT endpoint is unsafe or unsupported for native login reuse")
+	}
+	return nil
+}
+
+func validateNativeConfig(config map[string]json.RawMessage, managedDefaultRoute bool) (string, error) {
 	if config == nil {
 		return "", fmt.Errorf("Codex cannot expose its effective configuration")
 	}
 	for key, expected := range map[string]string{"forced_login_method": "chatgpt", "model_provider": "openai", "openai_base_url": nativeOpenAIBase, "chatgpt_base_url": nativeChatGPTBase} {
+		if managedDefaultRoute && (key == "openai_base_url" || key == "chatgpt_base_url") && nativeEndpointUnset(config[key]) {
+			continue
+		}
 		var actual string
 		if err := json.Unmarshal(config[key], &actual); err != nil || actual != expected {
 			return "", fmt.Errorf("Codex effective %s is unsafe or unsupported", key)
